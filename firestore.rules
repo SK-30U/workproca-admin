@@ -12,7 +12,13 @@ service cloud.firestore {
     match /{document=**} { allow read, write: if esDueno(); }
     match /acceso/{email} { allow read: if request.auth != null && request.auth.token.email == email; }
     match /solicitudes/{id} {
-      allow create: if invitado() && request.resource.data.autor == request.auth.token.email && request.resource.data.estado == 'pendiente';
+      allow create: if invitado()
+        && request.resource.data.autor == request.auth.token.email
+        && request.resource.data.estado == 'pendiente'
+        && request.resource.data.col in ['asistencia', 'adelantos', 'movimientos', 'invMovs', 'inventario', 'activos', 'adjuntos', 'adjuntosImg', 'trabajadores', 'facturas']
+        && request.resource.data.op in ['set', 'merge', 'update', 'delete']
+        && !(request.resource.data.col in ['facturas', 'trabajadores', 'activos', 'inventario'] && request.resource.data.op == 'delete')
+        && (request.resource.data.col != 'facturas' || request.resource.data.op == 'update');
       allow read: if invitado() && resource.data.autor == request.auth.token.email;
       // la persona puede retirar lo suyo mientras esté pendiente
       allow update: if invitado() && resource.data.autor == request.auth.token.email && resource.data.estado == 'pendiente' && request.resource.data.estado == 'retirada';

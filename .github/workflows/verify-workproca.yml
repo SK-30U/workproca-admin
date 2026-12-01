@@ -1,0 +1,114 @@
+name: Verify Workproca Gates
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-gates:
+    name: Syntax, SW Cache, Secrets & BOLA/BOPLA Gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run deterministic verification gates (including fault-injection self-test)
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          import os from 'node:os';
+          import path from 'node:path';
+          import vm from 'node:vm';
+
+          const REQUIRED = ['index.html', 'sw.js', 'firestore.rules', 'firebase-config.js', 'prueba/index.html', 'prueba/sw.js'];
+          const SECRETS = [
+            ['Anthropic API Key', /\bsk-ant-[a-zA-Z0-9_-]{16,}\b/],
+            ['Generic sk- Key', /\bsk-(?:proj-)?[a-zA-Z0-9]{32,}\b/],
+            ['GitHub PAT', /\b(?:ghp_[a-zA-Z0-9]{30,}|github_pat_[a-zA-Z0-9_]{30,})\b/],
+            ['Private Key PEM', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
+            ['AWS Access Key', /\bAKIA[0-9A-Z]{16}\b/],
+          ];
+
+          function extractScripts(html) {
+            const out = [];
+            const re = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+            let m;
+            while ((m = re.exec(html)) !== null) {
+              if (/\bsrc\s*=/i.test(m[1] || '')) continue;
+              out.push({ line: html.slice(0, m.index).split('\n').length, code: m[2] });
+            }
+            return out;
+          }
+
+          function audit(dir) {
+            const fails = [];
+            for (const f of REQUIRED) {
+              if (!fs.existsSync(path.join(dir, f))) return [`UNMEASURABLE: missing ${f}`];
+            }
+            for (const f of ['index.html', 'prueba/index.html']) {
+              const blocks = extractScripts(fs.readFileSync(path.join(dir, f), 'utf8'));
+              if (!blocks.length) fails.push(`FAIL: ${f} has 0 inline script blocks`);
+              blocks.forEach((b, i) => {
+                try { new vm.Script(b.code, { filename: `${f}#L${b.line}` }); }
+                catch (e) { fails.push(`FAIL: ${f} script #${i + 1} (L${b.line}) syntax error: ${e.message}`); }
+              });
+            }
+            for (const f of ['sw.js', 'prueba/sw.js', 'firebase-config.js']) {
+              try { new vm.Script(fs.readFileSync(path.join(dir, f), 'utf8'), { filename: f }); }
+              catch (e) { fails.push(`FAIL: ${f} syntax error: ${e.message}`); }
+            }
+            const swP = fs.readFileSync(path.join(dir, 'sw.js'), 'utf8').match(/const\s+CACHE\s*=\s*['"]([^'"]+)['"]/);
+            const swT = fs.readFileSync(path.join(dir, 'prueba/sw.js'), 'utf8').match(/const\s+CACHE\s*=\s*['"]([^'"]+)['"]/);
+            if (!swP || !swT) fails.push('FAIL: missing CACHE constant in sw.js or prueba/sw.js');
+            else if (swP[1] === swT[1] || !swT[1].includes('prueba')) fails.push(`FAIL: SW cache collision (${swP[1]} vs ${swT[1]})`);
+
+            const pHtml = fs.readFileSync(path.join(dir, 'index.html'), 'utf8');
+            const tHtml = fs.readFileSync(path.join(dir, 'prueba/index.html'), 'utf8');
+            if (/VERSI[ÓO]N DE PRUEBA/i.test(pHtml)) fails.push('FAIL: staging banner leaked into production index.html');
+            if (!/VERSI[ÓO]N DE PRUEBA/i.test(tHtml)) fails.push('FAIL: prueba/index.html missing staging banner');
+
+            for (const f of [...REQUIRED, 'README.md', 'INSTRUCCIONES.md'].filter(x => fs.existsSync(path.join(dir, x)))) {
+              const txt = fs.readFileSync(path.join(dir, f), 'utf8');
+              for (const [name, re] of SECRETS) if (re.test(txt)) fails.push(`FAIL: ${f} matched ${name}`);
+            }
+
+            const rules = fs.readFileSync(path.join(dir, 'firestore.rules'), 'utf8');
+            if (/match\s+\/config\/\{id\}[^\n]*['"]ia['"]/.test(rules)) fails.push('FAIL: config/ia exposed to invitado()');
+            if (!/match\s+\/solicitudes\/\{id\}[\s\S]*?request\.resource\.data\.col\s+in\s+\[/.test(rules)) {
+              fails.push('FAIL: firestore.rules missing solicitudes collection allowlist');
+            }
+            if (!/COLS_SOLICITUD/.test(pHtml) || !/COLS_SOLICITUD/.test(tHtml)) {
+              fails.push('FAIL: decidirSolicitud missing COLS_SOLICITUD allowlist');
+            }
+            return fails;
+          }
+
+          // Fault-injection self-test (prove gate fails when broken)
+          const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wk-ci-'));
+          fs.mkdirSync(path.join(tmp, 'prueba'), { recursive: true });
+          for (const f of REQUIRED) fs.copyFileSync(f, path.join(tmp, f));
+          fs.appendFileSync(path.join(tmp, 'sw.js'), '\nfunction broken( {\n');
+          if (!audit(tmp).some(x => x.includes('sw.js syntax error'))) {
+            console.error('SELF-TEST FAILED: broken JS was not caught');
+            process.exit(1);
+          }
+          fs.rmSync(tmp, { recursive: true, force: true });
+          console.log('✓ Fault-injection self-test passed');
+
+          const failures = audit(process.cwd());
+          if (failures.length) {
+            failures.forEach(f => console.error('✗', f));
+            process.exit(1);
+          }
+          console.log('✓ All Workproca verification gates passed.');
+          EOF

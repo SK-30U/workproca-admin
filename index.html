@@ -4608,10 +4608,33 @@ Responde solo con un objeto JSON:
   const exacto = (x, m) => !!m && String(m.fecha||'')===String((x.datos||{}).fecha||'') && (x.col!=='movimientos' || normTxt(m.concepto)===normTxt((x.datos||{}).concepto));
   function diaLocal(iso){ const d=new Date(iso); if(isNaN(d)) return String(iso||'').slice(0,10); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; }
   function esDuplicada(x){ return !!yaRegistrada(x) || solicitudes.some(y=>y.id!==x.id && y.estado==='pendiente' && y.col===x.col && String(y.fecha)<String(x.fecha) && x.op!=='delete' && y.op!=='delete' && ((y.docId&&y.docId===x.docId) || parecidos(x.col, y.datos, x.datos))); }
+  const COLS_SOLICITUD=['asistencia','adelantos','movimientos','invMovs','inventario','activos','adjuntos','adjuntosImg','trabajadores','facturas'];
+  const CAMPOS_AV_SOL=['actividades','avanceHist','avanceSnap','avInicio','avCompromiso','avSabado','avDomingo','avHorasDia','avDiasEsp','actualizado'];
   async function decidirSolicitud(id, aprobar, motivo){
     let x=solicitudes.find(z=>z.id===id); if(!x||!gDb||decidiendo.has(id)) return; decidiendo.add(id);
     try{
       let aviso='';
+      if(aprobar){
+        const opS=x.op||'set', idS=String(x.docId||'').trim();
+        if(!COLS_SOLICITUD.includes(x.col) || !idS || !['set','merge','update','delete'].includes(opS)
+          || (opS==='delete' && ['facturas','trabajadores','activos','inventario'].includes(x.col))
+          || (x.col==='facturas' && opS!=='update')){
+          toast(`Solicitud bloqueada por seguridad (${x.col||'?'} · ${opS}). Recházala.`); return; }
+        if(x.col==='facturas' && x.datos){
+          const limpios=Object.fromEntries(Object.entries(x.datos).filter(([k])=>CAMPOS_AV_SOL.includes(k)));
+          if(!Object.keys(limpios).length){ toast('Solicitud de orden sin campos de avance permitidos.'); return; }
+          x={...x, docId:idS, datos:limpios}; }
+        else if(x.col==='trabajadores' && x.datos){
+          if(opS==='update'){
+            const limpios=Object.fromEntries(Object.entries(x.datos).filter(([k])=>k==='activo'||k==='actualizado'));
+            if(!Object.keys(limpios).length){ toast('Solicitud de trabajador sin campos permitidos.'); return; }
+            x={...x, docId:idS, datos:limpios};
+          } else {
+            const t0=trabs.find(w=>w.id===idS), d={...x.datos}; delete d.tarifa; delete d.cedula;
+            x={...x, docId:idS, datos:t0?{...d, tarifa:t0.tarifa, ...(t0.cedula!==undefined?{cedula:t0.cedula}:{})}:d};
+          }
+        } else x={...x, docId:idS};
+      }
       if(aprobar && x.op!=='delete'){
         /* Si el dueño cambió ese mismo registro después de que se envió, se muestran las dos versiones antes de pisar nada */
         const act=actualDe(x.col, x.docId); const cambiadoDespues=act && String(act.actualizado||act.creado||'')>String(x.fecha||'');
